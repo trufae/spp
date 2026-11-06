@@ -3,7 +3,9 @@
 #ifndef INCLUDE_P_SPP_H
 #define INCLUDE_P_SPP_H
 
-#if __UNIX__
+#include <ctype.h>
+
+#if R2__UNIX__
 #include <unistd.h>
 #endif
 
@@ -39,7 +41,7 @@ static char *cmd_to_str(const char *cmd) {
 	char *out = (char *)calloc (4096, 1);
 	char *tout;
 	int ret = 0, len = 0, outlen = 4096;
-	FILE *fd = popen (cmd, "r");
+	FILE *fd = r_sandbox_popen (cmd, "r");
 	while (fd) {
 		len += ret;
 		ret = fread (out + len, 1, 1023, fd);
@@ -98,6 +100,7 @@ static TAG_CALLBACK(spp_get) {
 	var = spp_var_get (buf);
 	if (var) {
 		out_printf (out, "%s", var);
+		free (var);
 	}
 	return 0;
 }
@@ -133,6 +136,7 @@ static TAG_CALLBACK(spp_add) {
 		var = spp_var_get (buf);
 		if (var) {
 			ret = atoi (var);
+			free (var);
 		}
 		ret += atoi (eq + 1);
 		snprintf (res, sizeof (res), "%d", ret);
@@ -207,23 +211,57 @@ static TAG_CALLBACK(spp_system) {
 }
 
 static TAG_CALLBACK(spp_include) {
-	char *incdir;
 	if (!state->echo[state->ifl]) {
 		return 0;
 	}
-	incdir = getenv("SPP_INCDIR");
-	if (incdir) {
-		char *b = strdup (incdir);
-		char *p = realloc (b, strlen (b) + strlen (buf) + 3);
-		if (p) {
-			b = p;
-			strcat (b, "/");
-			strcat (b, buf);
-			spp_file (b, out);
+	bool absolute = *buf == '/' || (*buf == '\\' && buf[1] == '\\')
+		|| (isalpha ((unsigned char)*buf) && buf[1] == ':' && (buf[2] == '/' || buf[2] == '\\'));
+	char *incdir = r_sys_getenv ("SPP_INCDIR");
+	if (!incdir || absolute) {
+		spp_file (buf, out);
+		free (incdir);
+		return 0;
+	}
+#if R2__WINDOWS__
+	const char separator = ';';
+#else
+	const char separator = ':';
+#endif
+	char *dir = incdir;
+	size_t buflen = strlen (buf);
+	bool found = false;
+	while (dir) {
+		char *next = strchr (dir, separator);
+		if (next) {
+			*next++ = '\0';
 		}
-		free (b);
-	} else {
-		spp_file(buf, out);
+		if (!*dir) {
+			dir = ".";
+		}
+		size_t dirlen = strlen (dir);
+		if (dirlen > SIZE_MAX - buflen - 2) {
+			break;
+		}
+		char *path = malloc (dirlen + buflen + 2);
+		if (!path) {
+			break;
+		}
+		memcpy (path, dir, dirlen);
+		path[dirlen] = '/';
+		memcpy (path + dirlen + 1, buf, buflen + 1);
+		FILE *in = r_sandbox_fopen (path, "r");
+		free (path);
+		if (in) {
+			spp_io (in, out);
+			fclose (in);
+			found = true;
+			break;
+		}
+		dir = next;
+	}
+	free (incdir);
+	if (!found) {
+		fprintf (stderr, "Cannot find '%s'\n", buf);
 	}
 	return 0;
 }
@@ -231,6 +269,7 @@ static TAG_CALLBACK(spp_include) {
 static TAG_CALLBACK(spp_if) {
 	char *var = spp_var_get(buf);
 	state->echo[state->ifl + 1] = (var && *var != '0' && *var != '\0') ? 1 : 0;
+	free (var);
 	return 1;
 }
 
@@ -241,15 +280,17 @@ static TAG_CALLBACK(spp_ifeq) {
 	if (eq) {
 		*eq = '\0';
 		value = spp_var_get(value);
-		if (value && !strcmp (value, eq + 1)) {
+		if (value && !strcmp(value, eq+1)) {
 			state->echo[state->ifl + 1] = 1;
 		} else state->echo[state->ifl + 1] = 0;
+		free (value);
 //fprintf(stderr, "IFEQ(%s)(%s)=%d\n", buf, eq+1, echo[ifl]);
 	} else {
 		value = spp_var_get(buf);
 		if (!value || *value=='\0')
 			state->echo[state->ifl + 1] = 1;
 		else state->echo[state->ifl + 1] = 0;
+		free (value);
 //fprintf(stderr, "IFEQ(%s)(%s)=%d\n", buf, value, echo[ifl]);
 	}
 	return 1;
@@ -282,7 +323,7 @@ static TAG_CALLBACK(spp_grepline) {
 	ptr = strchr(buf, ' ');
 	if (ptr) {
 		*ptr= '\0';
-		fd = fopen (buf, "r");
+		fd = r_sandbox_fopen (buf, "r");
 		line = atoi (ptr+1);
 		if (fd) {
 			while (!feof (fd) && line--) {
@@ -320,7 +361,7 @@ static TAG_CALLBACK(spp_ifin) {
 	if (ptr) {
 		*ptr='\0';
 		var = getenv(buf);
-		if (strstr (ptr + 1, var)) {
+		if (var && strstr (ptr + 1, var)) {
 			state->echo[state->ifl + 1] = 1;
 		}
 	}
@@ -341,50 +382,47 @@ static TAG_CALLBACK(spp_default) {
 	return 0;
 }
 
-#if SPP_HAVE_SYSTEM
-static FILE *spp_pipe_fd = NULL;
-#endif
-
 static TAG_CALLBACK(spp_pipe) {
 #if SPP_HAVE_SYSTEM
-	spp_pipe_fd = popen (buf, "w");
+	state->pipe_fd = r_sandbox_popen (buf, "w");
 #endif
 	return 0;
 }
-
-static char *spp_switch_str = NULL;
 
 static TAG_CALLBACK(spp_switch) {
 	char *var = spp_var_get (buf);
 	if (var) {
-		spp_switch_str = strdup (var);
+		state->switch_str = strdup (var);
 	} else {
-		spp_switch_str = strdup ("");
+		state->switch_str = strdup ("");
 	}
+	free (var);
 	return 1;
 }
 
 static TAG_CALLBACK(spp_case) {
-	state->echo[state->ifl] = strcmp (buf, spp_switch_str)?0:1;
+	state->echo[state->ifl] = state->switch_str && !strcmp (buf, state->switch_str);
 	return 0;
 }
 
 static TAG_CALLBACK(spp_endswitch) {
-	free (spp_switch_str);
-	spp_switch_str = NULL;
+	free (state->switch_str);
+	state->switch_str = NULL;
 	return -1;
 }
 
 static TAG_CALLBACK(spp_endpipe) {
 #if SPP_HAVE_SYSTEM
-	/* TODO: Get output here */
+	if (!state->pipe_fd) {
+		return 0;
+	}
 	int ret = 0, len = 0;
 	int outlen = 4096;
 	char *str = (char *)malloc (4096);
 	char *tstr;
 	do {
 		len += ret;
-		ret = fread (str + len, 1, 1023, spp_pipe_fd);
+		ret = fread (str + len, 1, 1023, state->pipe_fd);
 		if (ret + 1024 > outlen) {
 			outlen += 4096;
 			tstr = realloc (str, outlen);
@@ -397,10 +435,8 @@ static TAG_CALLBACK(spp_endpipe) {
 	} while (ret > 0);
 	str[len] = '\0';
 	out_printf (out, "%s", str);
-	if (spp_pipe_fd) {
-		pclose (spp_pipe_fd);
-	}
-	spp_pipe_fd = NULL;
+	pclose (state->pipe_fd);
+	state->pipe_fd = NULL;
 	free (str);
 #endif
 	return 0;
@@ -408,8 +444,8 @@ static TAG_CALLBACK(spp_endpipe) {
 
 static PUT_CALLBACK(spp_fputs) {
 #if SPP_HAVE_SYSTEM
-	if (spp_pipe_fd) {
-		fprintf (spp_pipe_fd, "%s", buf);
+	if (out->proc->state.pipe_fd) {
+		fprintf (out->proc->state.pipe_fd, "%s", buf);
 	} else
 #endif
 	{
